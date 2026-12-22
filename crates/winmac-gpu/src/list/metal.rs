@@ -5166,8 +5166,8 @@ mod tests {
 
         assert!(crate::metal::on(), "set WINMAC_GPU=metal");
         let m = crate::metal::metal().expect("Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
-        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
-        let pipeline = m.compute_pipeline(shader).expect("binding-test pipeline (WINMAC_MSC_LIB)");
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/metal-rect-read.dxil"));
+        let pipeline = m.compute_pipeline(shader).expect("rectangle read pipeline (WINMAC_MSC_LIB)");
         let null = std::ptr::null();
 
         let mut ordered = [false; 2];
@@ -5175,25 +5175,16 @@ mod tests {
             let res = test_texture_with_flags(4, 4, 10, 1, 5); // RGBA16_FLOAT, RENDER_TARGET | UNORDERED_ACCESS
             let mt = crate::metal::texture::texture(res).unwrap();
             let views = m.new_buffer(48).unwrap();
-            let samplers = m.new_buffer(24).unwrap();
-            let data = m.new_buffer(2048).unwrap();
-            let sampler = m.sampler(crate::metal::SamplerArgs {
-                min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default()
-            }).unwrap();
-            // SAFETY: the indirect record follows the six root views in the 2048-byte buffer.
+            let data = m.new_buffer(512).unwrap();
+            // SAFETY: 16 float4 results occupy the first 256 bytes, followed by one dispatch record.
             unsafe {
-                std::ptr::write_bytes(data.cpu as *mut u8, 0, 1792);
-                ((data.cpu + 1792) as *mut [u32; 3]).write([1, 1, 1]);
+                std::ptr::write_bytes(data.cpu as *mut u8, 0, 256);
+                ((data.cpu + 256) as *mut [u32; 3]).write([1, 1, 1]);
                 (views.cpu as *mut [u64; 6]).write([0, mt.resource_id, 0, data.gpu, 0, 256]);
-                (samplers.cpu as *mut [u64; 3]).write([sampler.resource_id, 0, 0]);
             }
-            // binding-test.hlsl: texture and sampler in slot 0, raw output in slot 1, six root views.
-            let mut args = [0u8; 128];
-            args[8..12].copy_from_slice(&1u32.to_le_bytes());
-            let (tables, _) = args[64..112].as_chunks_mut::<8>();
-            for (word, offset) in tables.iter_mut().zip([256, 512, 768, 1024, 1280, 1536]) {
-                word.copy_from_slice(&(data.gpu + offset).to_le_bytes());
-            }
+            // Source texture in slot 0 and raw output in slot 1.
+            let mut args = [0u8; 8];
+            args[4..].copy_from_slice(&1u32.to_le_bytes());
 
             let (mut allocator, mut list) = (null, null);
             assert_eq!(
@@ -5218,10 +5209,10 @@ mod tests {
 
             let serial = with_state(list, |r| {
                 let s = &mut r.current.stream;
-                let heaps = (views.handle, samplers.handle);
+                let heaps = (views.handle, 0);
                 let consumer = if indirect {
                     let what = Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps, arguments: &args };
-                    s.indirect(what, (data.handle, 1792), 12, 1, None, 1);
+                    s.indirect(what, (data.handle, 256), 12, 1, None, 1);
                     Kind::Indirect
                 } else {
                     s.dispatch(pipeline.handle, pipeline.threads, heaps, &args, [1, 1, 1]);
@@ -5250,16 +5241,17 @@ mod tests {
                 ordered[i] = true;
                 assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
                 assert_eq!(m.errors(), 0);
-                // Linear samples are 0.5 at the rectangle edge and 0.25 outside it.
                 // SAFETY: the GPU is done; the raw output covers the first 256 bytes.
                 let words = unsafe { std::slice::from_raw_parts(data.cpu as *const u32, 64) };
                 for (i, &word) in words.iter().enumerate() {
-                    assert_eq!(word, 0.75f32.to_bits(), "compute read {i}, indirect={indirect}");
+                    let (x, y) = ((i / 4) % 4, i / 16);
+                    let expected: f32 = if x >= 2 && (1..3).contains(&y) { 0.75 } else { 0.25 };
+                    assert_eq!(word, expected.to_bits(), "texel ({x}, {y}) channel {}, indirect={indirect}", i % 4);
                 }
             }
             super::super::list_release(list);
             super::super::allocator_release(allocator);
-            for handle in [views.handle, samplers.handle, data.handle, sampler.handle] {
+            for handle in [views.handle, data.handle] {
                 m.release(handle);
             }
             crate::object::slot::<extern "system" fn(This) -> u32>(res, 0x10)(res);
