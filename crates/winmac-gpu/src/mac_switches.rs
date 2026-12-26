@@ -25,6 +25,19 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// `WINMAC_RAIN_LAYER=1` (off unless set): falling rain is drawn into a layer of its own and goes over the picture after
+/// the upscale (`crate::metal::rain_layer`). Part of the translation of two pixel programs (`crate::shader_cache`).
+pub(crate) fn rain_layer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAIN_LAYER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAIN_LAYER=1: rain goes over the picture after the upscale");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default
@@ -397,6 +410,35 @@ pub(crate) fn native_atomics() -> bool {
         let on = setting(std::env::var("WINMAC_NATIVE_ATOMICS").ok().as_deref(), false) && crate::metal::on();
         if on {
             tracing::info!("WINMAC_NATIVE_ATOMICS=1: 64-bit image maxima and minima are Metal's own atomics, not locks");
+        }
+        on
+    })
+}
+
+/// Whether a traced ray also needs finite components and a direction that is not zero
+/// (`winmac_shader::emit::Options::ray_strict`, sahib453/WinMac#512): only with `WINMAC_RAY_STRICT=1`. It
+/// changes translations of the ray-traced programs.
+pub(crate) fn ray_strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_STRICT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_STRICT=1: rays with an infinite component or no direction are misses");
+        }
+        on
+    })
+}
+
+/// Whether NaN tests are made on a float's bits (`winmac_shader::emit::Options::nan_bits`): only with
+/// `WINMAC_NAN_BITS=1`. The Metal bridge reads the same variable and then leaves the shader converter's
+/// compatibility flag 0x200 out, so the converter optimises on the assumption of no NaNs or infinities while
+/// the translation's NaN tests stay. It changes translations.
+pub(crate) fn nan_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NAN_BITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NAN_BITS=1: NaN tests on the bits; the shader converter's NaN/Inf optimisation on");
         }
         on
     })
@@ -992,6 +1034,17 @@ pub(crate) fn metal_rt_refit() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
 }
 
+/// mac, `WINMAC_METAL_RT_TOP_REFIT` (0 unless set; needs [`metal_rt`]): the title builds its top levels anew each frame. A
+/// number: while their entries keep their places a top level is refitted where it stands, at most so many times in a row,
+/// then built in full. The rays meet the same triangles either way.
+pub(crate) fn metal_rt_top_refit() -> u32 {
+    static ON: OnceLock<u32> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_TOP_REFIT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if metal_rt() { asked } else { 0 }
+    })
+}
+
 /// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
 /// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
 /// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
@@ -1163,7 +1216,8 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 /// `winmac_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
 /// branch taken says, 16 one read for one place within a block, 32 one read for one place of the host's
-/// own tables wherever an earlier one reaches). Off by
+/// own tables wherever an earlier one reaches, 64 old register values nothing reads, 128 meetings of a thread
+/// group at a barrier that nothing needs). Off by
 /// default. Exact: fewer instructions, the same results. It changes every
 /// translation, so the first run with it translates every program again.
 pub(crate) fn shader_clean() -> u32 {

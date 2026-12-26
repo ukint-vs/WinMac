@@ -7,15 +7,16 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "../bridge/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
 
-// Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 45% of it on a side, in nearly its shape (sides
+// Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 43% of it on a side, in nearly its shape (sides
 // are rounded to 16 pixels). The kernels take the sizes as numbers. The probe checks one of each kind.
 static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
 {
     // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
     if (!w || !h || w > (1u << 22) / h) return NO;
     if (outW < 1280 || outH < 720 || outW > 3840 || outH > 2160 || w > outW || h > outH) return NO;
-    if (w * 20 < outW * 9 || h * 20 < outH * 9) return NO;
+    if (w * 100 < outW * 43 || h * 100 < outH * 43) return NO;
     double shape = (double)(w * outH) / (double)(h * outW);
     return shape > 0.97 && shape < 1.03;
 }
@@ -28,6 +29,7 @@ typedef struct {
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
+static id<MTLComputePipelineState> fg_settle_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
 static BOOL fg_project_failed, fg_project_ready;
@@ -354,6 +356,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    half4 rgb = mix(b, c, prevWeight);\n"
             @"    output.write(half4(rgb.rgb, actual.a), p);\n"
             @"}\n";
+        if (fg_settle_mode()) code = [code stringByAppendingString:FG_SETTLE_SOURCE];
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
         NSError *err = nil;
@@ -366,6 +369,12 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         fg_camera_pso = model ? [d newComputePipelineStateWithFunction:model error:&err] : nil;
         id<MTLFunction> risk = [lib newFunctionWithName:@"wmMotionRisk"];
         fg_risk_pso = risk ? [d newComputePipelineStateWithFunction:risk error:&err] : nil;
+        id<MTLFunction> settle = fg_settle_mode() ? [lib newFunctionWithName:@"wmSettle"] : nil;
+        fg_settle_pso = settle ? [d newComputePipelineStateWithFunction:settle error:&err] : nil;
+        if (fg_settle_mode() && (!fg_settle_pso || fg_settle_pso.maxTotalThreadsPerThreadgroup < 128)) {
+            fprintf(stderr, "winmac_metal: FG settle unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
+            fg_settle_pso = nil;
+        }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
             !fg_synthesize_pso || fg_project_pso.maxTotalThreadsPerThreadgroup < 128 ||
@@ -429,6 +438,13 @@ static BOOL fg_project_init(id<MTLDevice> d, id<MTLTexture> depth, id<MTLTexture
     return YES;
 }
 
+static BOOL fg_scene_enabled; // 10-bit projection is opt-in on Apple family 10.
+static BOOL fg_project_color_format(MTLPixelFormat fmt)
+{
+    return fmt == MTLPixelFormatRGBA8Unorm
+        || (fg_scene_enabled && (fmt == MTLPixelFormatRGB10A2Unorm || fmt == MTLPixelFormatBGR10A2Unorm));
+}
+
 static BOOL fg_project_match(id<MTLTexture> tex, MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLTextureUsage usage)
 {
     return tex && tex.pixelFormat == fmt && tex.textureType == MTLTextureType2D && tex.sampleCount == 1 &&
@@ -444,7 +460,8 @@ static BOOL fg_project_encode(
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
-    MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm;
+    MTLPixelFormat fmt = dst ? dst.pixelFormat : MTLPixelFormatInvalid;
+    if (!fg_project_color_format(fmt)) return NO;
     MTLTextureUsage read = MTLTextureUsageShaderRead;
     if (!cb || !gate || !isfinite(fov) || fov < 5.0f || fov > 150.0f || !fg_project_size(w, h, outW, outH) ||
         !isfinite(sx) || !isfinite(sy) || fabsf(sx) > w || fabsf(sy) > h || !sx || !sy ||

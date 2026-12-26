@@ -192,9 +192,18 @@ pub fn run(
     winmac_hle::runtime::set_image_path(image.base(), exe);
     // Driving keys and direct mouse look (supported build only). No title thread runs yet.
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
-    if !xbox {
+    let scene = winmac_loader::scene::wanted() && winmac_gpu::wine_darwin();
+    if !xbox || scene {
         // SAFETY: `image` is the mapped title.
         unsafe { winmac_hle::modules::title_controls::install(image.base()) };
+    }
+    // A benchmark scene (`WINMAC_BENCHMARK=1` with `WINMAC_SCENE=<file>`; docs/scenes.md). Off unless asked for.
+    if scene {
+        // SAFETY: the image is mapped and no title thread runs yet.
+        match unsafe { winmac_loader::scene::install(image.base(), image.info()) } {
+            Ok(scene) => println!("benchmark      on: scene {} version {}, {} s", scene.id, scene.version, scene.seconds),
+            Err(why) => println!("benchmark      not applied: {why}"),
+        }
     }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
@@ -816,6 +825,12 @@ pub fn run(
     // (`WINMAC_RAIN_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::title_fixes::install(image.base()) };
+    // Four rewrites of hot title code (`WINMAC_HOT_CODE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { winmac_loader::hot_code::install(image.base(), image.info().size_of_image as usize) };
+    // The title's sound output stays open over a short stall (`WINMAC_AUDIO_PATIENCE_MS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { winmac_hle::modules::audio::patience::install(image.base(), image.info().size_of_image as usize) };
     // Opt-in supported-build instance handle-table guard & lookup fix (`WINMAC_HANDLE_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::handle_table::install(image.base()) };
