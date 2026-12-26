@@ -478,10 +478,18 @@ fn pay(owed: Owed) {
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);
     }
-    for (fence, value) in owed.signals {
+    pay_signals(&owed.signals, &owed.pending_ids);
+}
+
+fn pay_signals(signals: &[(usize, u64)], pending_ids: &[u64]) {
+    for &(fence, value) in signals {
         crate::fence::set(fence as This, value);
     }
-    finish_pending(&owed.pending_ids);
+    // A final release can make the address available to another fence.
+    finish_pending(pending_ids);
+    for &(fence, _) in signals {
+        crate::fence::let_go(fence as This);
+    }
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker:
@@ -642,10 +650,7 @@ fn pump(s: &mut State) -> u32 {
     };
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
-    let mut signal = |f: usize, value: u64| {
-        let pending_id = record_pending(Vec::new(), vec![(f, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
-    };
+    let mut signal = |f, value| enqueue_submit(signal_job(f, value));
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
@@ -891,14 +896,27 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
     complete();
     let mut s = state();
-    if s.held.holds_work(queue as usize) {
-        crate::fence::keep(fence);
-        s.held.push(queue as usize, Item::Signal(fence as usize, value));
-        pump(&mut s);
+    if let Some(job) = queue_signal(&mut s.held, queue as usize, fence, value) {
+        enqueue_submit(job);
     } else {
-        let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
+        pump(&mut s);
     }
+}
+
+/// Both paths hand one reference to `pay_signals`, even when the worker can pay at once.
+fn queue_signal(held: &mut Held<Arc<Segment>>, queue: usize, fence: This, value: u64) -> Option<SubmitJob> {
+    crate::fence::keep(fence);
+    if held.holds_work(queue) {
+        held.push(queue, Item::Signal(fence as usize, value));
+        None
+    } else {
+        Some(signal_job(fence as usize, value))
+    }
+}
+
+fn signal_job(fence: usize, value: u64) -> SubmitJob {
+    let pending_id = record_pending(Vec::new(), vec![(fence, value)]);
+    SubmitJob::Signal { fence, value, pending_id }
 }
 
 /// A queue's fence `Wait`: the queue's later work waits for the value.
@@ -1118,8 +1136,7 @@ fn workers() {
                             }
                         };
                         if immediate {
-                            crate::fence::set(fence as This, value);
-                            finish_pending(&[pending_id]);
+                            pay_signals(&[(fence, value)], &[pending_id]);
                         }
                     }
                     SubmitJob::Present { frame, size, texture, pq, overlay } => {
@@ -1213,6 +1230,56 @@ fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_signal_keeps_its_fence_until_paid() {
+        use crate::{fence, object};
+
+        let mut f = std::ptr::null();
+        assert_eq!(fence::create(std::ptr::null(), 0, 0, &fence::FENCE_IIDS[0], &mut f), object::S_OK);
+        let mut held = Held::new();
+        let Some(SubmitJob::Signal { fence, value, pending_id }) = queue_signal(&mut held, 1, f, 3) else {
+            panic!("an idle queue submits at once");
+        };
+        assert_eq!(object::refs(f), 2);
+        pay_signals(&[(fence, value)], &[pending_id]);
+        assert_eq!(fence::value(f), 3);
+        assert_eq!(object::refs(f), 1);
+
+        // Two signals behind one segment, paid together at the same serial.
+        held.push(1, Item::Segment(Arc::default(), Vec::new()));
+        assert!(queue_signal(&mut held, 1, f, 7).is_none());
+        assert!(queue_signal(&mut held, 1, f, 5).is_none());
+        assert_eq!(object::refs(f), 3);
+        let mut owed = VecDeque::new();
+        held.pump(&mut World {
+            read: &read,
+            fence: &pending_fence_value,
+            run: &mut |_, _| unreachable!(),
+            signal: &mut |fence, value| {
+                let SubmitJob::Signal { pending_id, .. } = signal_job(fence, value) else { unreachable!() };
+                owe(&mut owed, 1, Owed {
+                    signals: vec![(fence, value)],
+                    pending_ids: vec![pending_id],
+                    ..Default::default()
+                });
+            },
+            owed: &mut |_, _| false,
+            ahead: false,
+            met_ahead: &|_| false,
+            joining: Some(crate::hold::Joining {
+                leaves: &|_, _| None,
+                pending_leaves: None,
+                can_join: &|_, _| true,
+                run: &mut |_, segments| assert_eq!(segments.len(), 1),
+            }),
+        });
+        assert_eq!(pending_fence_value(f as usize), 7);
+        pay(owed.pop_front().unwrap().1);
+        assert_eq!(fence::value(f), 5);
+        assert_eq!(pending_fence_value(f as usize), 5);
+        assert_eq!(object::release_ref(f), 0);
+    }
 
     #[test]
     fn backlog_window_only_expands_for_ready_batches() {
