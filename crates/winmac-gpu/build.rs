@@ -34,6 +34,7 @@ fn main() {
     };
     for (src, dst) in [
         ("src/metal/binding-test.hlsl", "metal-binding.dxil"),
+        ("src/metal/rect-read-test.hlsl", "metal-rect-read.dxil"),
         ("src/metal/pages-test.hlsl", "metal-pages.dxil"),
         ("src/metal/typed-test.hlsl", "metal-typed.dxil"),
         ("src/metal/kind-test.hlsl", "metal-kind.dxil"),
