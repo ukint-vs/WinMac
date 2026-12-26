@@ -4851,21 +4851,6 @@ mod tests {
         }
     }
 
-    fn rt_to_compute_record(resource: usize) -> [u8; 64] {
-        let mut r = [0u8; 64];
-        // Sync RENDER_TARGET -> COMPUTE_SHADING, Access RENDER_TARGET -> SHADER_RESOURCE.
-        r[0..4].copy_from_slice(&0x40u32.to_le_bytes());
-        r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
-        r[8..12].copy_from_slice(&0x8u32.to_le_bytes());
-        r[12..16].copy_from_slice(&0x80u32.to_le_bytes());
-        // Layout RENDER_TARGET to SHADER_RESOURCE, every subresource.
-        r[16..20].copy_from_slice(&2u32.to_le_bytes());
-        r[20..24].copy_from_slice(&6u32.to_le_bytes());
-        r[24..32].copy_from_slice(&resource.to_le_bytes());
-        r[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
-        r
-    }
-
     /// Barrier groups as the title builds them: the textures named, once each; a buffer record names no
     /// texture; a global group or a record without a resource is about everything.
     #[test]
@@ -4982,6 +4967,21 @@ mod tests {
         let unread = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: std::ptr::null() }];
         // SAFETY: as above.
         assert!(unsafe { group_textures(&unread) }.is_err());
+    }
+
+    fn rt_to_compute_record(resource: usize) -> [u8; 64] {
+        let mut r = [0u8; 64];
+        // Sync RENDER_TARGET -> COMPUTE_SHADING, Access RENDER_TARGET -> SHADER_RESOURCE.
+        r[0..4].copy_from_slice(&0x40u32.to_le_bytes());
+        r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        r[8..12].copy_from_slice(&0x8u32.to_le_bytes());
+        r[12..16].copy_from_slice(&0x80u32.to_le_bytes());
+        // Layout RENDER_TARGET to SHADER_RESOURCE, every subresource.
+        r[16..20].copy_from_slice(&2u32.to_le_bytes());
+        r[20..24].copy_from_slice(&6u32.to_le_bytes());
+        r[24..32].copy_from_slice(&resource.to_le_bytes());
+        r[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        r
     }
 
     /// Texture copies as the recorder records them, run on the GPU (under
